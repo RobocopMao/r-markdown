@@ -2,7 +2,6 @@
 import { ref, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { getSetting, setSetting } from '@/config/settings'
-import BetaBadge from '@/components/BetaBadge.vue'
 import {
   Puzzle,
   Paperclip,
@@ -356,7 +355,6 @@ function toggleCollapse() {
               >
                 <Layers :size="14" class="shrink-0" />
                 AI 素材
-                <BetaBadge />
               </button>
             </div>
           </div>
