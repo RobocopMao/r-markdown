@@ -89,11 +89,36 @@ export function allowedAttrsByTag(): Record<string, string[]> {
 
 /** 把属性白名单渲染成 prompt 里的一小段（比速查表多一列：这个标签能写哪些属性） */
 export function componentAttrReference(): string {
-  return Object.entries(allowedAttrsByTag())
+  const table = Object.entries(allowedAttrsByTag())
     .map(
       ([tag, attrs]) => `- \`<${tag}>\`：${attrs.map((a) => `\`${a}\``).join(' ') || '（无属性）'}`,
     )
     .join('\n')
+  return [table, '', cssAttrNameWarning()].join('\n')
+}
+
+/**
+ * 属性名对照表：模型习惯按 CSS 写属性名，而组件属性几乎全是短名。
+ *
+ * 实测（2026-12-06，16 条真实需求跑首版）：**被驳回的 12 条里有 11 条是这个错**——
+ * `<text font-size="16px">`、`<container background="#fff" border-radius="12">`。
+ * 代码侧 `fixCssNamedAttrs()` 已经能无损改回来，但**改回来的那一刻用户已经在等第二次生成**，
+ * 所以这份对照表也要进 prompt：能一次写对，就别靠修。
+ */
+function cssAttrNameWarning(): string {
+  const pairs = Object.entries(CSS_ATTR_ALIASES)
+    .filter(([css, hit]) => css !== 'style' && hit.css && hit.attr !== css)
+    .map(([css, hit]) => `\`${css}\` → \`${hit.attr}\``)
+  return [
+    '**属性名不是 CSS 属性名。** 下面这些是最常写错的一批，写错会被静默忽略（不报错、也不显示）：',
+    pairs.join('、') + '。',
+    '组件根本没有的样式（`margin-top`、`padding-bottom`、`align-items`、`box-shadow`、`border` 这类）' +
+      '一律写进 `extra-style="margin-top:6px;box-shadow:0 2px 8px rgba(0,0,0,.06)"`——' +
+      '只有 `<container>` `<row>` `<column>` `<text>` 有 `extra-style`，别的组件没有。',
+    '**不要给组件标签写 `class`**：组件不认 class，微信也会把 class 整个丢掉，样式一律靠属性和 `extra-style`。',
+    '**没有 `<icon>` 这个组件**，也不要用 `<svg>` 画图标去拼版式——要图标就用 emoji（✅ ⚡ 🔒 📊 这类）' +
+      '或纯文字编号，图标位留空让用户自己换图。',
+  ].join('\n')
 }
 
 /**
@@ -265,7 +290,11 @@ export function checkNamedOnly(requirement: string, text: string): string | null
   if (named.length === 0) return null
   if (ADDITIVE_HINTS.some((w) => requirement.includes(w))) return null
 
-  const body = text.replace(/\{\{RMIMG_\d+\}\}/g, '')
+  // 必须先遮住 `<html>` / `<svg>` 块再扫：`<svg>` 里的 `<title>` `<text>` `<g>` 是 SVG 自己的标签，
+  // 和我们的同名组件毫无关系。不遮的话「做一个点击揭晓的 svg」必然被判成
+  // 「点名只要 svg，输出里却多了 <title>、<text>」——实测就是这么误伤了一整类交互素材，
+  // 逼得模型删掉 SVG 里的标题和文字，画面直接没了内容。
+  const body = splitVerbatimBlocks(text.replace(/\{\{RMIMG_\d+\}\}/g, '')).masked
   const known = new Set(components.map((c) => c.tag))
   known.add('svg')
   const used = [...body.matchAll(/<([a-z][\w-]*)\b(?=[\s/>])/gi)].map((m) => m[1].toLowerCase())
@@ -532,6 +561,363 @@ function wrapBareHtml(text: string, notes: string[]): string {
 }
 
 /**
+ * `<html>` 块里用 `<style>` + `class` 挂样式 → 展开成每个元素自己的行内 `style`。
+ *
+ * 实测（2026-12-06）：模型给「金句卡片 / 时间线 / 数据图表」这类偏设计的素材，有相当比例会直接
+ * 吐一整页网页——`<style>` 里几十行 class 规则 + `class="card"` 挂在元素上。这在浏览器里最好看，
+ * 但微信编辑器**会把 class 和第 `<style>` 标签整个丢掉**，粘进公众号只剩一堆裸标签。
+ *
+ * 这种稿子不该直接驳回：内容和版式意图都是对的，缺的只是「把 CSS 摊到元素上」这一步机械转换。
+ * 摊完视觉几乎一致（同一份声明换个位置），比重试一次快得多。
+ *
+ * **只在能完整搬的时候搬**：选择器只认类选择器（`.foo` / `.foo .bar` / `.foo > .bar`）。
+ * 一旦出现伪类、伪元素、属性选择器、标签选择器，整块**原样返回、一个字符都不动**——
+ * 那类选择器依赖元素状态或文档结构，硬搬会静默改坏版式，比让质检驳回重写糟糕得多。
+ * `@media` / `@keyframes` 这类 at-rule 单独剥掉（见 `stripAtRules`），不算「搬不了」。
+ */
+function inlineHtmlStyleBlock(block: string, notes: string[]): string {
+  const styleBlocks = [...block.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi)]
+  const hasClass = /\bclass\s*=\s*"/i.test(block)
+
+  // 没有 `<style>` 只剩「孤立 class」：没有任何规则引用它，删掉对渲染毫无影响
+  // （微信本来就会丢掉 class），留着却会被判成「用了 class」白驳回一次。
+  if (styleBlocks.length === 0) {
+    if (!hasClass) return block
+    notes.push('元素上挂了没有任何规则引用的 class（微信会丢掉它，本就不生效），已删掉')
+    return block.replace(/\sclass\s*=\s*"[^"]*"/gi, '')
+  }
+  if (!hasClass) {
+    notes.push('`<style>` 块里没有匹配到任何元素（微信也会丢掉它），已删掉')
+    return block.replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '').replace(/\n{3,}/g, '\n\n')
+  }
+
+  const vars = new Map<string, string>()
+  const rules: Array<{ steps: SelectorStep[]; decls: string }> = []
+  const droppedAtRules: string[] = []
+  const droppedSelectors: string[] = []
+
+  for (const m of styleBlocks) {
+    const raw = m[1].replace(/\/\*[\s\S]*?\*\//g, '')
+    // `@media` / `@keyframes` / `@font-face` 整块剥掉：它们是「窄屏覆盖 / 动画关键帧」这类
+    // 附加规则，塞不进行内样式。丢掉它们只是让手机端的微调失效，比整段样式全丢好得多。
+    const css = stripAtRules(raw, droppedAtRules)
+    for (const rule of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      const selector = rule[1].trim()
+      const decls = rule[2].trim()
+      if (!selector || !decls) continue
+      if (/^:root\b/i.test(selector)) {
+        for (const v of decls.matchAll(/(--[\w-]+)\s*:\s*([^;]+)/g)) vars.set(v[1], v[2].trim())
+        continue
+      }
+      for (const one of selector.split(',')) {
+        const piece = one.trim()
+        if (!piece) continue
+        const steps = parseSelector(piece)
+        // 搬不了的规则**逐条丢掉**，但绝不半搬：`body { padding:24px }`、`* { box-sizing }`、
+        // `.card::before` 这类依赖文档根、所有元素或伪元素，摊到某个具体元素上必然是错的位置。
+        // 丢掉只损失这几条附加样式（通常是页面留白与装饰），比把整段素材判死重来好得多。
+        if (!steps) {
+          droppedSelectors.push(piece)
+          continue
+        }
+        rules.push({ steps, decls })
+      }
+    }
+  }
+  // 一条规则都搬不了也继续往下走：清掉 `<style>` 与 class，内容原样留下
+
+  // 声明里的 `var(--x)` 先按 `:root` 的值落成字面量：微信会把 CSS 变量整条删掉
+  const resolveVars = (decls: string): string =>
+    decls.replace(
+      /var\(\s*(--[\w-]+)\s*(?:,[^)]*)?\)/g,
+      (whole, name: string) => vars.get(name) ?? whole,
+    )
+
+  // 顺序扫一遍标签，维护祖先栈——`.card .title` 这种后代选择器要靠它才能匹配
+  const stack: Array<{ tag: string; classes: string[] }> = []
+  let touched = false
+  const out = block.replace(
+    /<(\/?)([a-z][\w-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>/g,
+    (whole, slash: string, tag: string, raw: string) => {
+      const lower = tag.toLowerCase()
+      if (/^style$/i.test(lower)) return whole
+      if (slash) {
+        const at = stack.map((x) => x.tag).lastIndexOf(lower)
+        if (at >= 0) stack.length = at
+        return whole
+      }
+      const classAttr = raw.match(/\sclass\s*=\s*"([^"]*)"/i)
+      const classes = classAttr ? classAttr[1].split(/\s+/).filter(Boolean) : []
+      const selfClosing = /\/\s*$/.test(raw)
+      const chain = [...stack, { tag: lower, classes }]
+      const decls: string[] = []
+      for (const rule of rules) {
+        if (matchesSelector(chain, rule.steps)) decls.push(resolveVars(rule.decls))
+      }
+      if (!selfClosing) stack.push({ tag: lower, classes })
+      if (!classAttr && decls.length === 0) return whole
+
+      const ownStyle = raw.match(/\sstyle\s*=\s*"([^"]*)"/i)?.[1] ?? ''
+      // class 规则在前、元素自己的行内 style 在后：行内优先级更高，合并后结果与浏览器里一致
+      const merged = [decls.join(';'), ownStyle.trim()]
+        .map((x) => x.replace(/;+$/, ''))
+        .filter(Boolean)
+        .join(';')
+      let next = raw.replace(/\sclass\s*=\s*"[^"]*"/i, '')
+      if (merged) {
+        next = /\sstyle\s*=\s*"/i.test(next)
+          ? next.replace(/\sstyle\s*=\s*"[^"]*"/i, ' style="' + merged + '"')
+          : next + ' style="' + merged + '"'
+      }
+      touched = true
+      return '<' + tag + next + '>'
+    },
+  )
+
+  // 一条规则都没匹配到具体元素也一样要收尾：`<style>` 与孤立的 class 留着就是「微信不支持的写法」，
+  // 删掉它们不影响内容（那些规则本来就没命中任何东西）
+  const final = out.replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '').replace(/\n{3,}/g, '\n\n')
+  if (!touched) {
+    const bare = final.replace(/\sclass\s*=\s*"[^"]*"/gi, '')
+    if (bare === block) return block
+    notes.push(
+      '`<style>` 里的规则没有一条能落到具体元素上（微信也会丢掉它），已连同 class 一起删掉，内容不变',
+    )
+    return bare
+  }
+  notes.push(
+    '原本用 `<style>` + class 挂样式（微信会把两者整个丢掉），已展开成每个元素自己的行内 `style`，版式不变' +
+      (droppedAtRules.length > 0
+        ? `（${droppedAtRules.map((x) => `@${x}`).join('、')} 这类规则行内样式表达不了，已丢弃）`
+        : ''),
+  )
+  return final
+}
+
+/**
+ * 剥掉 `@media` / `@keyframes` / `@font-face` 这类 at-rule 整块（含嵌套花括号）。
+ *
+ * 行内 `style` 里表达不了这些规则，而它们通常只是「手机端微调」——丢了不影响桌面版式，
+ * 留着却会因为「微信不支持 `<style>`」把整段素材判死。剥掉的规则名记进 `dropped` 供提示。
+ */
+function stripAtRules(css: string, dropped: string[]): string {
+  let out = ''
+  let i = 0
+  while (i < css.length) {
+    const at = css.indexOf('@', i)
+    if (at < 0) {
+      out += css.slice(i)
+      break
+    }
+    out += css.slice(i, at)
+    // 找这条 at-rule 的选择器头与它的花括号体
+    const braceStart = css.indexOf('{', at)
+    if (braceStart < 0) break
+    const head = css.slice(at, braceStart).trim()
+    const name = head.match(/^@([\w-]+)/)?.[1] ?? ''
+    let depth = 0
+    let j = braceStart
+    for (; j < css.length; j += 1) {
+      if (css[j] === '{') depth += 1
+      else if (css[j] === '}') {
+        depth -= 1
+        if (depth === 0) break
+      }
+    }
+    if (name && !dropped.includes(name)) dropped.push(name)
+    i = j + 1
+  }
+  return out
+}
+
+/** 选择器的一段：`\.card` → { combinator: ' ', classes: ['card'] } */
+/**
+ * 行内 style 里的 `position: relative|static` → 直接删掉。
+ *
+ * 微信服务器保存时会把 `position` 整条删掉（连带 `top` / `left` / `z-index`）。而
+ * `position: relative` 在**没有任何偏移量**时是纯 no-op——删掉它渲染结果一模一样；
+ * 留着却会让这段素材被判成「微信不支持的写法」，白等一次重试。
+ *
+ * `position: absolute` 不动：它是真的在摆位置，删了版式会散，那种稿子该重写。
+ */
+/**
+ * 清掉 `<svg>` 标签上的 `class`。
+ *
+ * 为什么单独一条：`<svg>` 块在 `splitVerbatimBlocks()` 里就被换成了占位符，
+ * 所以 `inlineHtmlStyleBlock()` 扫到它时它还不是标签——class 一直留到最后。
+ * SVG 的 class 微信同样会丢（`<style>` 也进不去），留着只会被判成「用了 class」白驳回。
+ */
+function stripSvgClass(text: string, notes: string[]): string {
+  if (!/<svg\b[^>]*\sclass\s*=/i.test(text)) return text
+  notes.push('`<svg>` 标签上的 class 已删掉（SVG 的样式只能写成元素属性，微信不认 class）')
+  return text.replace(/(<svg\b[^>]*?)\sclass\s*=\s*"[^"]*"/gi, '$1')
+}
+
+function stripInertPosition(text: string, notes: string[]): string {
+  if (!/position\s*:\s*(?:relative|static)/i.test(text)) return text
+  let touched = false
+  const out = text.replace(/style\s*=\s*"([^"]*)"/gi, (whole, decls: string) => {
+    if (!/position\s*:\s*(?:relative|static)/i.test(decls)) return whole
+    touched = true
+    const kept = decls
+      .split(';')
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .filter((x) => !/^position\s*:\s*(?:relative|static)\b/i.test(x))
+    return 'style="' + kept.join(';') + '"'
+  })
+  if (!touched) return text
+  notes.push('`position: relative` 没有任何偏移量，属于空声明（微信也会删掉它），已清掉，版式不变')
+  return out
+}
+
+interface SelectorStep {
+  combinator: ' ' | '>'
+  classes: string[]
+}
+
+/**
+ * 把一条选择器拆成「段 + 组合符」序列。
+ *
+ * 只认纯类选择器（`.a` / `.a.b` / `.a .b` / `.a > .b`），别的一律返回 null——
+ * 伪类、伪元素、属性选择器、标签选择器都要忽略 `:root` 上下文或浏览器状态，
+ * 搬进行内样式只会变成一条永远不生效（或错误生效）的死样式。
+ */
+function parseSelector(selector: string): SelectorStep[] | null {
+  if (!selector) return null
+  const steps: SelectorStep[] = []
+  let combinator: ' ' | '>' = ' '
+  const tokens = selector
+    .replace(/\s*([>])\s*/g, ' $1 ')
+    .trim()
+    .split(/\s+/)
+  for (const token of tokens) {
+    if (token === '>') {
+      if (steps.length === 0) return null
+      combinator = '>'
+      continue
+    }
+    if (!/^(?:\.[\w-]+)+$/.test(token)) return null
+    steps.push({ combinator, classes: token.slice(1).split('.') })
+    combinator = ' '
+  }
+  return steps.length > 0 ? steps : null
+}
+
+/**
+ * 判断「祖先链 + 当前元素」是否命中一条选择器。
+ *
+ * `chain` 的最后一个元素是当前元素，往前是父、祖父……`' '` 组合符在祖先里任找，
+ * `'>'` 只看紧邻的上一级。
+ */
+function matchesSelector(chain: Array<{ classes: string[] }>, steps: SelectorStep[]): boolean {
+  const matchFrom = (elementIndex: number, stepIndex: number): boolean => {
+    if (elementIndex < 0) return false
+    const step = steps[stepIndex]
+    const hasAll = step.classes.every((c) => chain[elementIndex].classes.includes(c))
+    if (!hasAll) return false
+    if (stepIndex === 0) return true
+    const prev = steps[stepIndex - 1]
+    if (prev.combinator === '>') return matchFrom(elementIndex - 1, stepIndex - 1)
+    for (let i = elementIndex - 1; i >= 0; i -= 1) {
+      if (matchFrom(i, stepIndex - 1)) return true
+    }
+    return false
+  }
+  return matchFrom(chain.length - 1, steps.length - 1)
+}
+
+/**
+ * SVG 里的 `<defs>` / `url(#x)` 引用 → 就地摊平成纯色，并把定义块删掉。
+ *
+ * 微信保存时会把 `id` 全部删掉，于是 `<linearGradient id="g">` 还留着、`fill="url(#g)"` 全指不到，
+ * 结果是「形状在、颜色没了」——实测这是交互 SVG 与手绘图表被驳回的头号原因，
+ * 而且这类稿子通常已经有 30 秒以上的生成耗时，重试一次的代价最大。
+ *
+ * 但它是**可逆的近似**：渐变取第一个 stop 的颜色、投影滤镜直接去掉、裁剪/遮罩去掉引用。
+ * 这些都不改变版式与内容，只是把「微信里必然失效」的写法换成「微信里能生效」的写法，
+ * 视觉效果比原稿略平，但比「颜色全丢 / 白等一次重试」好得多。修过的项进 `notes` 告知用户。
+ *
+ * 反过来说：一旦遇到自己算不出来的引用（例如 `url(#x)` 指向一个我们没解析到的元素），
+ * 整块原样返回，交给质检去驳回——不乱改是这里的底线。
+ */
+function flattenSvgDefs(text: string, notes: string[]): string {
+  if (!/<defs\b/i.test(text)) return text
+
+  // ① 收集渐变：id → 第一个 stop 的颜色（没有 stop-color 就退回淡灰）
+  const fills = new Map<string, string>()
+  const extraAttrs = new Map<string, Array<{ key: string; value: string }>>()
+  const defsBlocks = [...text.matchAll(/<defs\b[^>]*>([\s\S]*?)<\/defs\s*>/gi)].map((m) => m[1])
+  if (defsBlocks.length === 0) return text
+
+  for (const block of defsBlocks) {
+    for (const m of block.matchAll(
+      /<(linearGradient|radialGradient)\b([^>]*)>([\s\S]*?)<\/\1\s*>/gi,
+    )) {
+      const id = m[2].match(/\sid\s*=\s*"([^"]+)"/i)?.[1]
+      if (!id) continue
+      const first = m[3].match(/stop-color\s*=\s*"([^"]+)"/i)?.[1]
+      const last = [...m[3].matchAll(/stop-color\s*=\s*"([^"]+)"/gi)].pop()?.[1]
+      fills.set(id, (first ?? last ?? '#e9edf5').trim())
+    }
+    // 投影 / 模糊这类滤镜：直接去掉 filter 引用最安全（保留形状与颜色）
+    for (const m of block.matchAll(/<(filter|clipPath|mask|pattern|marker|symbol)\b([^>]*)>/gi)) {
+      const id = m[2].match(/\sid\s*=\s*"([^"]+)"/i)?.[1]
+      if (!id) continue
+      extraAttrs.set(id, [])
+    }
+  }
+  if (fills.size === 0 && extraAttrs.size === 0) return text
+
+  let touched = false
+  let unknownRef = false
+
+  const replaced = text.replace(/<defs\b[^>]*>[\s\S]*?<\/defs\s*>/gi, () => {
+    touched = true
+    return ''
+  })
+
+  // ② 把 `url(#x)` 引用换成纯色 / 删掉该属性
+  const out = replaced
+    .replace(
+      /\s(fill|stroke|stop-color|flood-color)\s*=\s*"url\(\s*#([\w:.-]+)\s*\)"/gi,
+      (whole, attr: string, id: string) => {
+        const color = fills.get(id)
+        if (!color) {
+          unknownRef = true
+          return whole
+        }
+        touched = true
+        return ` ${attr}="${color}"`
+      },
+    )
+    .replace(
+      /\s(filter|clip-path|mask|marker-start|marker-end)\s*=\s*"url\(\s*#([\w:.-]+)\s*\)"/gi,
+      (_w, _a, id: string) => {
+        if (!extraAttrs.has(id) && !fills.has(id)) {
+          unknownRef = true
+          return _w
+        }
+        touched = true
+        return ''
+      },
+    )
+    // ③ `style` 里的 url(#x) 与 CSS 变量一起清掉（微信都会删）
+    .replace(/style\s*=\s*"([^"]*url\(\s*#[^)]+\)[^"]*)"/gi, (whole, value: string) => {
+      if (!/url\(\s*#/.test(value)) return whole
+      unknownRef = true
+      return whole
+    })
+
+  if (unknownRef) return text
+  if (!touched) return text
+  notes.push(
+    'SVG 里的 `<defs>` 渐变 / 滤镜引用已换成微信能生效的写法（渐变取主色作纯色填充、投影滤镜去掉），形状与文字不变',
+  )
+  return out
+}
+
+/**
  * 把写错位置的数据搬回属性上（确定性修复，不靠模型）。
  *
  * 实测最顽固的一类错误：模型把 `<chart>` 当成 Markdown 表格来写——
@@ -553,14 +939,23 @@ export function repairMaterialOutput(text: string): { text: string; notes: strin
   // 不能过下面这套照组件语法写的修复链（否则 `splitInlineBlocks` 会把单行 SVG 硬拆三行）
   const { masked, html, svg } = splitVerbatimBlocks(text)
   const repaired = repairMarkup(masked, notes)
-  // `<div>` → `<section>`：无损改名，排在还原之前逐块处理，不影响块外的组件语法
-  const sections = html.map((block) => convertDivToSection(block, notes))
+  // `<div>` → `<section>`：无损改名，排在还原之前逐块处理，不影响块外的组件语法。
+  // `<style>` + class 的整页写法也在这里落地（见 `inlineHtmlStyleBlock`）：公众号会把
+  // class 和第 <style> 标签整个丢掉，不改成行内样式的话，这段 HTML 粘过去就是一堆裸标签。
+  const sections = html.map((block) =>
+    inlineHtmlStyleBlock(convertDivToSection(block, notes), notes),
+  )
   // 容器包裹放最后：前面那些修复都按组件的 body 认形状，先包一层不影响，但排在最后
   // 可以保证不管前面怎么改，最终产出的最外层一定是容器。`<html>` / `<svg>` 块不包。
   const restored = restoreVerbatimBlocks(repaired, sections, svg)
+  // SVG 的 <defs> / url(#x) 要等块还原之后再摊平：遮罩期间它只是一串占位符
+  const restoredSvg = stripSvgClass(
+    stripInertPosition(flattenSvgDefs(restored, notes), notes),
+    notes,
+  )
   // 空行清理放最后：`wrapInContainer()` 会新加 `<container>` 开闭标签，
   // 先清的话它和第一个子标签之间那条空行清不掉。
-  return { text: tightenTagGaps(wrapInContainer(restored, notes)), notes }
+  return { text: tightenTagGaps(wrapInContainer(restoredSvg, notes)), notes }
 }
 
 /**
@@ -601,7 +996,15 @@ function tightenTagGaps(text: string): string {
 function repairMarkup(text: string, notes: string[]): string {
   // 裸原生 HTML 要先包起来，后面的修复与质检才认得出这是「合法的纯 HTML 素材」
   const wrapped = wrapBareHtml(text, notes)
-  const repaired = wrapped.replace(
+  // `<div>` → `<section>`：外层只对「原本就带 `<html>` 块」的做过转换（见 repairMaterialOutput），
+  // 而刚被 `wrapBareHtml()` 补上壳的这一批是新的，必须在这里补一遍，否则它会带着 `<div>` 进质检
+  // 被判定为「微信不支持的写法」——实测「做成卡片」这类需求就是这么白丢一次重试的。
+  const sectioned = wrapped.includes('<html')
+    ? inlineHtmlStyleBlock(convertDivToSection(wrapped, notes), notes)
+    : wrapped
+  // 属性名归一化要最早做：后面按 body / 按属性认形状的修复都依赖「属性名是对的」
+  const styled = fixCssNamedAttrs(sectioned, notes)
+  const repaired = styled.replace(
     /<chart\b([^>]*)>([\s\S]*?)<\/chart>/gi,
     (whole, rawAttrs: string, rawBody: string) => {
       if (!rawBody.trim()) return whole
@@ -628,9 +1031,45 @@ function repairMarkup(text: string, notes: string[]): string {
     },
   )
 
+  // `<chart data='[{"label":"Q1","value":1280}]'>`：数据用 JSON 数组写在 `data` 上。
+  // `data` 不是 `<chart>` 的属性，`labels` / `values` 才是——两者一一对应、纯搬运，直接修。
+  const chartData = repaired.replace(
+    /<chart\b([^>]*)>\s*<\/chart\s*>/gi,
+    (whole, rawAttrs: string) => {
+      const data = rawAttrs.match(/\sdata\s*=\s*(['"])([\s\S]*?)\1/i)?.[2]
+      if (!data) return whole
+      let items: Array<Record<string, unknown>>
+      try {
+        const parsed = JSON.parse(data)
+        if (!Array.isArray(parsed)) return whole
+        items = parsed as Array<Record<string, unknown>>
+      } catch {
+        return whole
+      }
+      const labels: string[] = []
+      const values: string[] = []
+      for (const item of items) {
+        const label = item.label ?? item.name ?? item.x
+        const value = item.value ?? item.y ?? item.count
+        if (label === undefined || value === undefined) return whole
+        labels.push(String(label))
+        values.push(String(value))
+      }
+      if (labels.length === 0) return whole
+      let attrs = rawAttrs.replace(/\sdata\s*=\s*(['"])[\s\S]*?\1/i, '')
+      if (!/\slabels\s*=/.test(attrs)) attrs += ` labels="${labels.join(',')}"`
+      if (!/\svalues\s*=/.test(attrs)) attrs += ` values="${values.join(',')}"`
+      notes.push(
+        '图表数据原本写成 `data="{…}"` 的 JSON（`data` 不是图表的属性），已拆到 `labels` / `values`',
+      )
+      return `<chart${attrs}></chart>`
+    },
+  )
+
   // 拆行要最早做：后面那些按 body 认形状的修复（compare 两栏标题、cta 属性）
   // 都要求正文已经独占行，否则 `<cta …>文字</cta>` 的正文在正则里根本抓不到。
-  const lined = splitInlineBlocks(repaired, notes)
+  const renamedImg = renameImageTag(chartData, notes)
+  const lined = splitInlineBlocks(renamedImg, notes)
   // 换标签要排在 `moveMisplacedTitle()` 之前：`<title title="…" btn="…">` 的标题本来在属性上，
   // 先搬进正文的话，换成 `<cta>` 之后就没有 `title` 属性了。
   const upgraded = upgradeCardToCta(lined, notes)
@@ -963,6 +1402,31 @@ function splitTitleSubtitle(text: string, notes: string[]): string {
       return `<title${rawAttrs} subtitle="${parts[1]}">${parts[0]}</title>`
     },
   )
+}
+
+/**
+ * 无歧义的标签改名：`<image>` → `<img>`。
+ *
+ * `<image>` 是 SVG 的写法，模型拿它当「图片组件」很常见；两者语义完全一致（都是放一张图），
+ * 只是 tag 名不同，属纯改名、无损。只收这一对，别的同义标签（`<card>` / `<divider>`）语义跨度
+ * 太大，改名可能把人家的版式意图改掉，留给质检驳回更稳。
+ *
+ * 属性名也对齐：SVG 的 `href` / `xlink:href` 在 `<img>` 上对应 `src`。
+ */
+function renameImageTag(text: string, notes: string[]): string {
+  if (!/<\/?image\b/i.test(text)) return text
+  const out = text
+    .replace(/<image\b([^>]*)>/gi, (_whole, raw: string) => {
+      const attrs = raw.replace(
+        /\s(?:xlink:)?href\s*=\s*"([^"]*)"/gi,
+        (_m, v: string) => ` src="${v}"`,
+      )
+      return `<img${attrs}>`
+    })
+    .replace(/<\/image\s*>/gi, '')
+  if (out === text) return text
+  notes.push('图片写成了 SVG 的 `<image>`（组件里是 `<img>`），已自动改名，图片地址一并挪到 `src`')
+  return out
 }
 
 /**
@@ -1362,6 +1826,386 @@ function fixAliasAttrs(text: string, notes: string[]): string {
 }
 
 /**
+ * 模型按 CSS 属性名写组件属性（`font-size` / `background` / `border-radius`…）。
+ *
+ * 实测（2026-12-06，16 条真实需求跑首版）：**11 条首版被驳回，原因全是这一类**——
+ * `<text font-size="16px">`、`<container background="#fff" border-radius="12">`、
+ * `<text line-height="1.6">`。组件属性表里这些键一个都不存在，渲染时整条被静默忽略，
+ * 但模型并不知道——它看到的是「样式属性」这个概念，写什么名字都是「对的」。
+ *
+ * 两类处理，都是无损的：
+ * 1. **同名不同写法**（`font-size` → `size`、`background` → `bg`）：直接改名，语义完全一致；
+ * 2. **组件根本没有的样式**（`margin-top`、`align-items`、`flex-shrink`…）：
+ *    搬进 `extra-style`（`container` / `row` / `column` / `text` 都支持，原样拼进 style 末尾），
+ *    效果与它想写的一模一样。
+ *
+ * 搬进 `extra-style` 只在这四个组件上做：别的组件（`<steps>` `<title>` `<badges>`…）
+ * 没有这个属性，硬塞进去等于换个名字继续失效，不如留着让质检驳回——那种情况确实该重写。
+ */
+const CSS_ATTR_ALIASES: Record<string, { attr: string; css: string }> = {
+  'font-size': { attr: 'size', css: 'font-size' },
+  'font-weight': { attr: 'weight', css: 'font-weight' },
+  'line-height': { attr: 'height', css: 'line-height' },
+  'font-style': { attr: 'style', css: 'font-style' },
+  'text-align': { attr: 'align', css: 'text-align' },
+  'text-decoration': { attr: 'decoration', css: 'text-decoration' },
+  'letter-spacing': { attr: 'spacing', css: 'letter-spacing' },
+  'text-transform': { attr: 'transform', css: 'text-transform' },
+  background: { attr: 'bg', css: 'background' },
+  'background-color': { attr: 'bg', css: 'background' },
+  radius: { attr: 'radius', css: 'border-radius' },
+  'border-radius': { attr: 'radius', css: 'border-radius' },
+  gutter: { attr: 'gap', css: 'gap' },
+  span: { attr: 'flex', css: 'flex' },
+  style: { attr: 'style', css: '' },
+  justify: { attr: '', css: 'justify-content' },
+  layout: { attr: '', css: 'flex-direction' },
+  'align-items': { attr: '', css: 'align-items' },
+  'justify-content': { attr: '', css: 'justify-content' },
+  'box-shadow': { attr: '', css: 'box-shadow' },
+  border: { attr: '', css: 'border' },
+  color: { attr: 'color', css: 'color' },
+}
+
+/**
+ * 几个语义型属性名的取值要顺手翻译：`layout="horizontal"` 的意图就是 `direction="row"`。
+ * 只翻这几个明确对应的词，别的取值原样保留——猜错方向会把竖排写成横排。
+ */
+const DIRECTION_ALIASES: Record<string, string> = {
+  horizontal: 'row',
+  vertical: 'column',
+  row: 'row',
+  column: 'column',
+  'row-reverse': 'row-reverse',
+  'column-reverse': 'column-reverse',
+}
+
+/** `justify` 的取值是 flex 的分布词，翻译成 CSS 才有效 */
+const JUSTIFY_ALIASES: Record<string, string> = {
+  start: 'flex-start',
+  end: 'flex-end',
+  center: 'center',
+  between: 'space-between',
+  around: 'space-around',
+  evenly: 'space-evenly',
+}
+
+/**
+ * 布尔式写法（`<text bold>` / `bold="true"`）→ 具名属性 + 固定取值。
+ *
+ * 这是模型最常见的「HTML 直觉」：把加粗当成一个开关属性。组件只认 `weight="bold"`，
+ * 写 `bold` 会被整条忽略（而且 `bold` 不带值时报错信息还看不出来），
+ * 效果是「用户要求加粗，出来是正常字重」。
+ */
+const BOOLEAN_ATTRS: Record<string, { attr: string; value: string }> = {
+  bold: { attr: 'weight', value: 'bold' },
+  italic: { attr: 'style', value: 'italic' },
+  underline: { attr: 'decoration', value: 'underline' },
+}
+
+/** 单字也认是 CSS 的属性名（不带连字符，`LOOKS_LIKE_CSS` 认不出来），一律搬进 `extra-style` */
+const SINGLE_WORD_CSS = new Set([
+  'style',
+  'gap',
+  'gutter',
+  'radius',
+  'shadow',
+  'border',
+  'opacity',
+  'position',
+  'height',
+  'max-height',
+  'min-height',
+  'box-sizing',
+  'float',
+  'clear',
+  'display',
+])
+
+/**
+ * 正文型组件的「伪属性」：值该写在标签中间，而不是属性上。
+ *
+ * 实测：`<text content="把复杂的事讲简单"></text>` —— `<text>` 的 `render` 读的是
+ * `body`，属性里那个 `content` 不存在，被静默忽略，渲染出来是一个空 `<span>`。
+ */
+const INLINE_BODY_ATTRS: Record<string, string[]> = {
+  text: ['content', 'value', 'text'],
+}
+
+/** 支持 `extra-style`（任意 CSS 拼进 style 末尾）的组件 */
+const EXTRA_STYLE_TAGS = new Set(['container', 'row', 'column', 'text'])
+
+/** 像 CSS 属性名的写法：小写 + 连字符（`margin-top`、`align-items`、`flex-shrink`） */
+const LOOKS_LIKE_CSS = /^[a-z]+(?:-[a-z]+)+$/
+
+/** 这些属性名不是 CSS，不能往 extra-style 里搬（布局语义，搬过去等于瞎写） */
+const NOT_CSS_NAMES = new Set([
+  'flex',
+  'span',
+  'wrap',
+  'align',
+  'justify',
+  'overflow',
+  'display',
+  'direction',
+  'ratio',
+  'z-index',
+])
+
+function fixCssNamedAttrs(text: string, notes: string[]): string {
+  const allowed = allowedAttrsByTag()
+  const renamed: string[] = []
+  const movedToStyle: string[] = []
+  const droppedClass: string[] = []
+  const droppedEventAttrs: string[] = []
+  const { masked, html, svg } = splitVerbatimBlocks(text)
+  let changed = false
+
+  // `<text content="标题"></text>` → `<text>标题</text>`：`content` 不是 `<text>` 的属性，
+  // 它的 `render` 读 body，写在属性上会被静默忽略，渲染出一个空 `<span>`。
+  // 正文已有内容时不动（防丢正文）。
+  const withBody = masked.replace(
+    /<([a-z][\w-]*)((?:[^<>"']|"[^"]*"|'[^']*')*)>\s*<\/\1\s*>/g,
+    (whole, tag: string, raw: string) => {
+      const candidates = INLINE_BODY_ATTRS[tag]
+      if (!candidates) return whole
+      for (const key of candidates) {
+        const m = raw.match(new RegExp(`\\s${key}\\s*=\\s*"([^"]*)"`))
+        const value = m?.[1]?.trim()
+        if (!m || !value) continue
+        changed = true
+        renamed.push(`${tag} 的 ${key}`)
+        return `<${tag}${raw.replace(m[0], '')}>${value}</${tag}>`
+      }
+      return whole
+    },
+  )
+
+  const out = withBody.replace(
+    /<([a-z][\w-]*)((?:[^<>"']|"[^"]*"|'[^']*')*?)(\/?)>/g,
+    (whole, tag: string, raw: string, selfClose: string) => {
+      const keys = allowed[tag]
+      if (!keys || !raw.trim()) return whole
+      // 属性解析：认 `k="v"` 与裸属性 `bold` 两种。裸属性只在 BOOLEAN_ATTRS 里时才收，
+      // 别的裸属性一律不认（认不了就重建，会把用户的属性删掉）
+      const tokenRe = /([a-z][\w-]*)(?:\s*=\s*"([^"]*)")?/g
+      const quotedValues = (raw.match(/=\s*"/g) ?? []).length
+      const attrs = new Map<string, string>()
+      const bareBools: string[] = []
+      for (const m of raw.matchAll(tokenRe)) {
+        const key = m[1]
+        const value = m[2]
+        if (value === undefined) {
+          if (BOOLEAN_ATTRS[key]) bareBools.push(key)
+          continue
+        }
+        if (!attrs.has(key)) attrs.set(key, value)
+      }
+      // 只有当「所有等号都配着双引号」时才重建：别的写法重建会悄悄丢属性，比不改更糟。
+      // 裸属性不算在内——它们本来就是 `bold` 这种没有值的写法。
+      if (attrs.size !== quotedValues) return whole
+      if (attrs.size === 0 && bareBools.length === 0) return whole
+
+      const next = new Map(attrs)
+      const extra: string[] = []
+      let touched = false
+
+      // `<column direction="vertical">`：column 永远是竖向列，它没声明 `direction`——
+      // 模型写这个是想说「里面竖着排」，纯属废属性，删掉即可（留着会被当成非法属性驳回）。
+      if (tag === 'column' && /^(vertical|column)$/i.test(next.get('direction') ?? '')) {
+        next.delete('direction')
+        touched = true
+      }
+
+      // `class` 在组件上没有意义（微信还会把 class 整个丢掉）：模型写它纯粹是想挂样式，
+      // 样式已经在 `extra-style` / 具名属性上了，删掉不影响渲染，留着却会被判成非法属性驳回。
+      if (next.has('class') && !keys.includes('class')) {
+        next.delete('class')
+        droppedClass.push(tag)
+        touched = true
+      }
+
+      // `border_radius` / `font_size` 这类下划线写法也先折成 kebab-case（模型偶尔会这么写）
+      for (const key of [...next.keys()]) {
+        if (keys.includes(key) || !key.includes('_')) continue
+        const kebab = key.replace(/_/g, '-')
+        if (next.has(kebab)) continue
+        const value = next.get(key) as string
+        next.delete(key)
+        next.set(kebab, value)
+        touched = true
+      }
+
+      // `borderRadius` / `fontSize` 这类驼峰写法先折成 kebab-case，再走下面的别名表
+      for (const key of [...next.keys()]) {
+        if (keys.includes(key) || !/[A-Z]/.test(key)) continue
+        const kebab = key.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase()
+        if (next.has(kebab)) continue
+        const value = next.get(key) as string
+        next.delete(key)
+        next.set(kebab, value)
+        touched = true
+      }
+
+      // `<text tag="badge">` / `<text tag="title">`：模型拿 `tag` 当「这一行是什么角色」的注释。
+      // 组件没有这个属性，删掉不影响渲染（角色靠字号字重体现）。
+      if (next.has('tag') && !keys.includes('tag')) {
+        next.delete('tag')
+        touched = true
+      }
+
+      // 组件上的事件属性与 `cursor` 一律删掉：R-Markdown 组件没有交互能力，微信正文也不执行脚本，
+      // 留着只会被当成非法属性打回（模型想表达「能点」时才会写它们——那件事只能由 `<svg>` + SMIL 做）。
+      for (const key of [...next.keys()]) {
+        if (!/^(?:on[a-z]+|cursor)$/i.test(key)) continue
+        next.delete(key)
+        droppedEventAttrs.push(key)
+        touched = true
+      }
+
+      // `<text level="h2">`：`<text>` 是行内文本，根本没有标题层级这个概念（`level` 是 `<p-title>` 的）。
+      // 想要「小节标题」就该用 `<p-title>`；这里只把无效属性删掉，字号字重照原样生效。
+      if (tag === 'text' && next.has('level')) {
+        next.delete('level')
+        touched = true
+      }
+
+      // 裸布尔属性：`<text bold>` → `weight="bold"`（`bold` 本身不在 attrs 里，靠 bareBools 带进来）
+      for (const key of bareBools) {
+        const bool = BOOLEAN_ATTRS[key]
+        if (!keys.includes(bool.attr) || next.has(bool.attr)) continue
+        next.set(bool.attr, bool.value)
+        renamed.push(`${key} → ${bool.attr}="${bool.value}"`)
+        touched = true
+      }
+
+      // 带值的布尔写法：`bold="true"` 映射成具名属性，`bold="false"` 直接删掉
+      for (const key of [...next.keys()]) {
+        const bool = BOOLEAN_ATTRS[key]
+        if (!bool) continue
+        const on = /^(true|1|yes|on|)$/i.test((next.get(key) ?? '').trim())
+        next.delete(key)
+        if (on && keys.includes(bool.attr) && !next.has(bool.attr)) {
+          next.set(bool.attr, bool.value)
+          renamed.push(`${key} → ${bool.attr}="${bool.value}"`)
+        }
+        touched = true
+      }
+
+      for (const [key, value] of [...next]) {
+        if (keys.includes(key)) continue
+        const alias = CSS_ATTR_ALIASES[key]
+        // ① 同一个东西的另一种写法：目标属性存在且还没写过 → 改名（语义完全一致）
+        if (alias && keys.includes(alias.attr) && !next.has(alias.attr)) {
+          next.delete(key)
+          next.delete(alias.attr)
+          next.set(alias.attr, value)
+          renamed.push(`${key} → ${alias.attr}`)
+          touched = true
+          continue
+        }
+        // ② `style="width:132px;border-radius:12px;…"`：先按声明逐条拆。
+        //    能对上具名属性的升成属性（`<img style="width:132px">` → `width="132px"`），
+        //    对不上的进 `extra-style`；组件连 `extra-style` 都没有的，剩下的直接丢掉——
+        //    反正它们在组件上同样不生效（微信也不认 `style` 挂在组件上）。
+        if (key === 'style') {
+          const decls = value
+            .split(';')
+            .map((x) => x.trim())
+            .filter(Boolean)
+            .map((x) => {
+              const at = x.indexOf(':')
+              return at > 0
+                ? { name: x.slice(0, at).trim().toLowerCase(), value: x.slice(at + 1).trim() }
+                : null
+            })
+            .filter((x): x is { name: string; value: string } => !!x)
+          if (decls.length > 0) {
+            next.delete('style')
+            const leftover: string[] = []
+            for (const decl of decls) {
+              const hit = CSS_ATTR_ALIASES[decl.name]
+              const target =
+                hit && keys.includes(hit.attr)
+                  ? hit.attr
+                  : keys.includes(decl.name)
+                    ? decl.name
+                    : ''
+              if (target && !next.has(target)) {
+                next.set(target, decl.value)
+                renamed.push(`style.${decl.name} → ${target}`)
+              } else leftover.push(`${decl.name}:${decl.value}`)
+            }
+            if (leftover.length > 0 && EXTRA_STYLE_TAGS.has(tag)) {
+              extra.push(...leftover)
+              movedToStyle.push(tag)
+            }
+            touched = true
+            continue
+          }
+        }
+        // ③ 组件根本没有的样式属性：有 extra-style 就整条搬进去，渲染效果与模型想写的完全一致
+        if (!EXTRA_STYLE_TAGS.has(tag)) continue
+        const css =
+          (alias && alias.css) || (LOOKS_LIKE_CSS.test(key) && !NOT_CSS_NAMES.has(key) ? key : '')
+        const wordCss = SINGLE_WORD_CSS.has(key) ? key : ''
+        const decl = css || wordCss
+        if (!decl) continue
+        next.delete(key)
+        // 取值也要翻译：`justify="between"` 写成 CSS 是 `space-between`，
+        // 原样搬过去会得到一条永远不生效的 `justify-content:between`。
+        const raw = value.trim().toLowerCase()
+        const translated =
+          decl === 'justify-content'
+            ? (JUSTIFY_ALIASES[raw] ?? value)
+            : decl === 'flex-direction'
+              ? (DIRECTION_ALIASES[raw] ?? value)
+              : value
+        extra.push(`${decl}:${translated}`)
+        movedToStyle.push(tag)
+        touched = true
+      }
+
+      if (!touched) return whole
+      changed = true
+
+      if (extra.length > 0) {
+        const prev = (next.get('extra-style') ?? '').trim().replace(/;$/, '')
+        next.set('extra-style', prev ? `${prev};${extra.join(';')}` : extra.join(';'))
+      }
+
+      const rebuilt = [...next].map(([k, v]) => `${k}="${v}"`).join(' ')
+      // 自闭合的 / 必须原样带回去：丢了它，`<container … />` 就成了一个没有闭合标签的空开标签，
+      // 后面 `expandSelfClosingTags()` 认不出来，整块被解析器丢弃（实测踩过）
+      const tail = selfClose ? ' />' : '>'
+      return `<${tag} ${rebuilt}${tail}`.replace(/\s+>$/g, '>')
+    },
+  )
+
+  if (renamed.length > 0) {
+    notes.push(
+      `${[...new Set(renamed)].join('、')}：这些属性名是按 CSS 写的，组件不认识（原本会被静默忽略），已改回组件属性名`,
+    )
+  }
+  if (droppedEventAttrs.length > 0) {
+    notes.push(
+      '组件上的 ' +
+        [...new Set(droppedEventAttrs)].join('、') +
+        ' 已删掉：组件没有交互能力，微信正文也不执行脚本（要「点一下动」只能用 <svg> + SMIL）',
+    )
+  }
+  if (droppedClass.length > 0) {
+    notes.push('组件标签上的 class 已删掉（组件不认 class，样式靠属性与 extra-style 生效）')
+  }
+  if (movedToStyle.length > 0) {
+    const list = [...new Set(movedToStyle)].map((t) => `<${t}>`).join('、')
+    notes.push(list + ' 上组件没有的样式属性已并进 extra-style，渲染效果不变')
+  }
+  if (!changed) return text
+  return restoreVerbatimBlocks(out, html, svg)
+}
+
+/**
  * `<title>` 的标题文字必须写在正文里，不能写在 `title` 属性上。
  *
  * 实测：模型经常写 `<title title="把复杂的事讲简单" subtitle="…"></title>`——它把「标题」
@@ -1480,12 +2324,39 @@ export function cleanMaterialOutput(raw: string): string {
   // 注意：<html> 组件本身是合法语法，但它不写文档结构，所以只在出现 html 根节点时才判断。
   if (/^<!DOCTYPE html>|^<html[\s\S]*<body|<head[\s>]/i.test(text)) {
     const body = text.match(/<body[^>]*>([\s\S]*?)<\/body>/i)
-    text = (body ? body[1] : text.replace(/<style[\s\S]*?<\/style>/gi, '')).trim()
+    // `<style>` 必须跟着 body 一起留下：里面的规则就是这段版式的全部内容，扔掉等于把设计清空。
+    // 后面 `inlineHtmlStyleBlock()` 会把规则摊成行内 `style`（微信只认行内样式），
+    // 摊不了的整块原样交给质检驳回——总之不能在这一步静默丢掉。
+    const styles = [...text.matchAll(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi)].map((m) => m[0])
+    const inner = (body ? body[1] : text.replace(/<style[\s\S]*?<\/style>/gi, '')).trim()
+    text = styles.length > 0 ? [...styles, inner].join('\n').trim() : inner
   }
 
   // 模型有时会自作主张包一层 <article> / <material>，那不是编辑器认识的标签
   const wrapper = text.match(/^<(article|material|output|result)>\s*\n?([\s\S]*?)\n?<\/\1>$/i)
   if (wrapper) text = wrapper[2].trim()
+
+  // 「如果需要更短的版本，可以用这版：」——模型爱多给一版让用户挑，但素材面板一次只该出一版，
+  // 多出来的那版会被当成正文塞进容器里（实测「做一段导语」就是这么被驳回的）。
+  const altVersion = /\n\s*(?:如果|若|如)(?:需要|想要|要)[^\n]{0,40}(?:版本|文案|说法)[\s\S]*$/
+  const withoutAlt = text.replace(altVersion, '')
+  if (withoutAlt !== text) text = withoutAlt.trim()
+
+  // 「选型说明：……」「导语正文：」这类小标题也要剥：模型先在正文前讲一遍思路，
+  // 连标题一起进容器就变成一段莫名其妙的话
+  const heading =
+    /^\s*(?:\*\*)?(?:选型说明|导语正文|正文|素材源码|代码如下|结果)(?:\*\*)?\s*[:：]\s*\n/i
+  const withoutHeading = text.replace(heading, '')
+  if (withoutHeading !== text) text = withoutHeading.trim()
+
+  // 源码后面跟一段「格式说明 / 使用说明」：那是解释文字，不是素材。
+  // 它的危害不只是多一段话——里面常会再引一次标签名（`**格式说明**：\`<timeline>\` 中每一行…`），
+  // 而修复链会把那个孤立的 `<timeline>` 当成真标签去补换行，最后变成「少了 1 个闭合标签」，
+  // 整块素材被判死。所以必须在最前面把它剥掉。
+  const tailNote =
+    /\n\s*(?:\*\*)?(?:格式说明|使用说明|写法说明|参数说明|说明|注意|备注|提示)(?:\*\*)?\s*[:：][\s\S]*$/
+  const withoutTailNote = text.replace(tailNote, '')
+  if (withoutTailNote !== text) text = withoutTailNote.trim()
 
   // 结尾「如需…可以…」「希望…」这类补充说明
   const tail =
@@ -1608,6 +2479,31 @@ export function buildMaterialSystemPrompt(opts: MaterialSystemOptions): string {
   parts.push('', '# 可用组件标签速查（除这些之外一个都不能用）', '', componentCheatsheet())
 
   parts.push('', '# 每个标签能写哪些属性（凭感觉加属性会被静默忽略）', '', componentAttrReference())
+
+  // 自查清单放**最后**：这是模型写完前最后读到的一段，规则离输出越近越管用。
+  // 每一条都对应一类实测里真实让首版被驳回、用户要多等一次生成的错法，
+  // 只写「会静态检查、会被退回」的那种，不重复上面已经讲清楚的通用规则。
+  parts.push(
+    '',
+    '# 出稿前自查（这 6 条是实测里首版被打回最多的地方，逐条对一遍）',
+    '',
+    '1. **属性名不是 CSS 名**：要 `size` 不要 `font-size`、要 `weight` 不要 `font-weight`、' +
+      '要 `height` 不要 `line-height`、要 `bg` 不要 `background` / `background-color`、' +
+      '要 `radius` 不要 `border-radius`、要 `gap` 不要 `gutter`。' +
+      '组件没有的样式（`margin-top`、`padding-bottom`、`box-shadow`、`border`、`align-items`）' +
+      '写进 `extra-style="margin-top:6px;box-shadow:0 2px 8px rgba(0,0,0,.06)"`。',
+    '2. **组件标签上不许有 `class`**，`<html>` 块里也不许；不许写 `<style>` 标签、' +
+      '不许用 `::before` / `::after` 伪元素。所有样式一律写成每个元素自己的行内 `style="…"`。',
+    '3. **`<html>` 里不许有 `position`**：连带 `top` / `left` / `z-index` 一起被微信删掉。' +
+      '排位置只能用 `display:flex` + `gap` / `margin` / `padding`；要叠放就画成最终形状，别靠定位。',
+    '4. **SVG 里不许有 `<defs>`，也不许写 `url(#x)`**：微信会删 `id`，渐变 / 裁剪 / 遮罩 / `<use>` 全部失效。' +
+      '渐变改成同位置的几个不同纯色 `fill` 色块，裁剪遮罩直接画成最终形状；交互只写裸 `begin="click"`。',
+    '5. **一排彩色 / 渐变标签就是 `<badges>`**：' +
+      '`<badges color="#ffffff" bg="#ff6b6b|#6c5ce7">增长|复利|长期主义</badges>`。' +
+      '别用 `<html>` 手画一排带 `border-radius` 的 `<span>`——画面再像也是三处要改。',
+    '6. **没有 `<icon>` 组件，也没有 `<Card>` `<Tag>` `<Button>` 这类组件**。' +
+      '要图标就用 emoji（⚡ 🔒 📊 ✅）或纯文字编号，不要为了图标去手写 `<svg>` 拼版式。',
+  )
 
   return parts.join('\n')
 }
@@ -2060,6 +2956,7 @@ const TAG_SYNONYMS: Record<string, string> = {
   carousel: 'slider',
   gallery: 'slider',
   image: 'img',
+  images: 'img',
   img: 'img',
   photo: 'img',
   picture: 'img',
@@ -2225,7 +3122,14 @@ const INTENT_EXPECTATIONS: Array<{
     tag: 'p-title',
     label: '分节标题',
   },
-  { words: ['步骤', '分步', '流程'], tag: 'steps', label: '步骤流' },
+  // 注意不能收「流程」：用户说「做一个流程图」要的是 `<mermaid>`，
+  // 收进来就会互相打脸（mermaid 提示刚让它用 mermaid，这条又要求出现 <steps>）。
+  {
+    words: ['步骤', '分步', '操作流程'],
+    tag: 'steps',
+    label: '步骤流',
+    unless: /流程图|时序图|关系图|架构图|拓扑图/,
+  },
   { words: ['对比', '比较'], tag: 'compare', label: '前后对比' },
   { words: ['时间线', '发展历程', '里程碑'], tag: 'timeline', label: '时间线' },
   { words: ['图表', '柱状图', '折线图'], tag: 'chart', label: '图表' },
@@ -2469,6 +3373,66 @@ export function checkMaterialOutput(text: string): string | null {
  * 写进 user message 而不是 system prompt，是因为它是**这一轮**的约束：
  * 上一轮可能点名了 `<steps>`，这一轮改口要 `<compare>`，只有按轮次投递才跟得上。
  */
+/**
+ * 需求直接命中某类成品组件时的「本轮提示」，贴在需求后面一起投递。
+ *
+ * 为什么不只写在 system prompt 里：**离输出越近的约束越管用**。实测「一排彩色标签」
+ * 这条规则在 system prompt 里写了两遍（契约第 5 条、选型表、铁律第 5 条），模型仍然会去
+ * 用 `<html>` 手画或 `<container>`+`<row>`+`<text>` 拼一排——因为它读到需求时想的是
+ * 「一排圆角小方块」，而离它最近的上下文里只有需求本身。把这条压在本轮需求下面，
+ * 命中率明显不同。
+ *
+ * 只处理「用户自己说得出这个词」的几类（标签 / 小节标题），别的选型交给技能里的映射表。
+ */
+function intentHint(requirement: string): string {
+  const hints: string[] = []
+  const isBadge = INTENT_EXPECTATIONS.find((r) => r.tag === 'badges')
+  if (isBadge && isBadge.words.some((w) => requirement.includes(w))) {
+    const avoided = isBadge.avoid?.some((w) => requirement.includes(w)) ?? false
+    // 「做一张卡片，关键词是 A、B」这类需求里标签只是配角，别硬推销
+    if (!avoided) {
+      hints.push(
+        '这一轮的成品就是 `<badges>`：`<badges color="#ffffff" bg="#34d399|#06b6d4|#6366f1">效率|协作|自动化</badges>`。' +
+          '标签用 `|` 分隔写一行，`bg` 里放两个以上颜色就是横向渐变。**不要**用 `<html>` 手画 `<span>`，' +
+          '也不要用 `<container>`/`<row>`/`<column>`/`<text>` 拼一排看起来一样的方块。',
+      )
+    }
+  }
+  const isTitle = INTENT_EXPECTATIONS.find((r) => r.tag === 'p-title')
+  if (isTitle && isTitle.words.some((w) => requirement.includes(w))) {
+    hints.push(
+      '带序号的小节标题用 `<p-title num="01" title="…" level="3"></p-title>`，不是 `<title>`（那是文章开头的封面大卡）。',
+    )
+  }
+  // 流程图 / 关系图：手写 HTML 画连线**必然要用 position**，而 position 在公众号里会被删
+  // （连带 top / left / z-index），出来就是一堆错位的方块。所以这类需求只能走 `<mermaid>`。
+  if (/流程图|时序图|关系图|架构图|拓扑图/.test(requirement)) {
+    hints.push(
+      '流程图 / 关系图用 `<mermaid>` 组件：正文写 mermaid 语法（`graph LR` / `A --> B`）。' +
+        '**不要用 `<html>` 手写连线**——那必须靠 `position` 摆位置，而微信会把 `position` 连同 ' +
+        '`top`/`left`/`z-index` 一起删掉，粘进公众号就是一堆错位的方块。',
+    )
+  }
+  // 数据图表：手写柱子/折线**必然要 position:absolute 去叠**，而微信会把 position 连同
+  // top/left 一起删掉——出来是一堆错位方块。所以只能走 `<chart>`（数据写在属性上，它自己画）。
+  if (/图表|柱状图|折线图|饼图|数据可视化|趋势图/.test(requirement)) {
+    hints.push(
+      '数据图表用 `<chart>`：`<chart type="bar" labels="Q1,Q2,Q3,Q4" values="1280,1560,1420,1890" title="季度营收"></chart>`。' +
+        '**数据写进 `labels` / `values` 两个属性**（逗号分隔，一一对应），不要写成 `data="{…}"`、' +
+        '也不要写进标签正文。**不要用 `<html>` 手写柱子**——叠柱子必须靠 `position:absolute`，' +
+        '微信会把它连同 `top`/`left` 一起删掉，粘进公众号就是一堆错位方块。',
+    )
+  }
+
+  // 时间线 / 里程碑：`<timeline>` 每行 `- 时间 | 标题 | 描述`，比自己用 position 画轴线稳得多
+  if (/时间线|里程碑|发展历程/.test(requirement)) {
+    hints.push(
+      '时间线用 `<timeline>`，每行写成 `- 时间 | 标题 | 描述`；不要手写 HTML 靠 `position` 画轴线（微信会删 `position`）。',
+    )
+  }
+
+  return hints.length > 0 ? hints.map((x) => `- ${x}`).join('\n') : ''
+}
 export function buildMaterialUserMessage(requirement: string, extra = ''): string {
   const named = renderNamedComponents(requirement)
   const lead = named
@@ -2478,6 +3442,9 @@ export function buildMaterialUserMessage(requirement: string, extra = ''): strin
       '（`<container>` `<row>` `<column>` `<text>`）自己搭，或者整段写成 `<html>` 包裹的原生 HTML，' +
       '不要硬塞进不相干的成品卡片）：'
   const parts = [lead, '', '<需求>', requirement.trim(), '</需求>']
+  // 命中成品组件的需求，把「这一轮该用哪个」直接压在需求下面（离输出最近，最管用）
+  const hint = intentHint(requirement)
+  if (hint) parts.push('', '<本轮选型>', hint, '</本轮选型>')
   if (named) {
     parts.push('', '<点名组件与写法>', named, '</点名组件与写法>')
   }
@@ -2516,6 +3483,8 @@ export function buildMaterialFollowUpMessage(instruction: string): string {
   if (named) {
     parts.push('', '<点名组件与写法>', named, '</点名组件与写法>')
   }
+  const hint = intentHint(instruction)
+  if (hint) parts.push('', '<本轮选型>', hint, '</本轮选型>')
   parts.push('', '输出改好之后的**完整素材源码**，不要只写改动的部分、不要解释改了什么。')
   return parts.join('\n')
 }
