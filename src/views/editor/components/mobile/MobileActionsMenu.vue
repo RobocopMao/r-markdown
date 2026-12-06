@@ -1,7 +1,6 @@
 <script setup vapor lang="ts">
 import { onMounted, onBeforeUnmount } from 'vue'
 import { useDropdownGroup } from '@/composables/useDropdownGroup'
-import BetaBadge from '@/components/BetaBadge.vue'
 import {
   Braces,
   EllipsisVertical,
@@ -95,10 +94,7 @@ onBeforeUnmount(() => {
     >
       <EllipsisVertical :size="15" />
     </button>
-    <!--
-      w-32（128px）是原来只放「AI 素材」四个字时的宽度；AI 素材后面挂上 Beta 角标后
-      一行放不下，会把「素材」折成两行。放宽到 w-36 并让选项不换行。
-    -->
+    <!-- w-36（144px）放得下最长的一项「保存到仓库」；选项一律不换行，别改成会折行的宽度 -->
     <div
       class="mobile-actions-dropdown absolute top-full right-0 mt-2 p-1.5 bg-white rounded-xl shadow-[0_8px_32px_rgba(0,0,0,0.12)] z-50 w-36"
       :class="{ show: isVisible }"
@@ -139,7 +135,6 @@ onBeforeUnmount(() => {
         >
           <Layers :size="14" />
           AI 素材
-          <BetaBadge />
         </button>
         <button
           class="mobile-action-option w-full flex items-center gap-2 whitespace-nowrap px-3 py-2 rounded-lg border-none bg-transparent cursor-pointer text-[13px] text-black/80 transition-colors duration-150 hover:bg-black/5"

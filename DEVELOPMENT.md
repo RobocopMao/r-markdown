@@ -2,7 +2,7 @@
 
 > 每次开发前必须阅读本文档，确保代码风格和项目结构一致。
 
-当前版本 **0.5.1**。
+当前版本 **0.5.5**。
 
 ## 项目概述
 
@@ -34,7 +34,6 @@ src/
 │   ├── BaseDrawer.vue       # 通用抽屉
 │   ├── BaseCheckbox.vue     # 通用勾选框（自绘样式，项目内不要用原生 checkbox）
 │   ├── BaseTooltip.vue      # 通用 tooltip
-│   ├── BetaBadge.vue        # 「Beta」角标（AI 素材四处入口共用，颜色跟随所在元素）
 │   ├── ImagePreview.vue     # 大图预览浮层（命令式 open(src, caption)，Teleport 到 body）
 │   ├── ConfirmDialog.vue    # 确认弹窗
 │   ├── DarkModeToggle.vue   # 深色模式切换
@@ -185,7 +184,7 @@ scripts/
 | `AiImageDialog.vue`                                                    | AI 配图（提示词 / 比例 · 分辨率或自定义宽高 · 质量 · 背景 / 出图预览与下载 · 添加到图库 · 添加到磁盘〔仅桌面端〕 / 插入编辑器 · 上传图床 · 保存磁盘并插入〔仅桌面端〕 / 结果保留倒计时 + 清空）      |
 | `AiMaterialDialog.vue`                                                 | AI 素材（**多轮对话**：与 AI 写作同构的会话流，每轮出的素材是一条左对齐全宽卡片，预览/源码双视图 + 字数统计 + 提醒都挂在那一版上，「插入到编辑器」〔`insertOwnLine`，不覆盖已有内容〕与「清空编辑器再插入」〔`replaceAll`，走 ConfirmDialog 确认〕放在**该版卡片底部**，页脚另有一个「插入最新一版」快捷动作；顶部「新建会话」清空重开、`aiMaterialSessionHours` 倒计时；生成仍按编辑器语法产出组件片段（容器按需包、拼版自动加边界注释，见第 33 条）；**不做「保存到我的素材」**） |
 | `Dropdown.vue`                                                         | 通用下拉                                                                                                                                                             |
-| `mobile/MobileActionsMenu.vue`                                         | 移动端操作菜单（**只有编辑 / 预览两种模式**；文章 Tab 用文章树自带的标题栏工具栏，不再有这个菜单。宽度 `w-32`，与 `MobileNavMenu` 的 `w-32` 一致。设置常驻顶栏右上角、不在此菜单内） |
+| `mobile/MobileActionsMenu.vue`                                         | 移动端操作菜单（**只有编辑 / 预览两种模式**；文章 Tab 用文章树自带的标题栏工具栏，不再有这个菜单。宽度 `w-36`，比 `MobileNavMenu` 的 `w-32` 宽一档以放下最长项「保存到仓库」，选项一律 `whitespace-nowrap`。设置常驻顶栏右上角、不在此菜单内） |
 | `mobile/MobileEditorToolbar.vue`                                       | 移动端编辑 Tab 快捷工具栏（PC 标题栏那排按钮在触屏没有 hover 二级菜单，故独立做一条可横向滚动的图标条：基础 / 容器 / 图片 / 组件 / 解析 + 13 个行内样式；前四类点开是底部 `Teleport` 面板。右端固定「撤销」按钮不参与横滚，走 CodeMirror 的 `undo` 命令，与 Cmd/Ctrl+Z 同一条历史栈） |
 
 ### 编辑器组合式函数（`src/views/editor/composables/`）
@@ -1151,16 +1150,12 @@ return { text: tightenTagGaps(wrapInContainer(restored, notes)), notes }
 - `SKILL.md`「第一步：先判断用哪个组件」开头改成「先看用户有没有点名」+ `>` 引用块写「默认口径是够用就手搭」；铁律第 1 条结尾、新增第 11 条同步。
 - `buildMaterialRetryMessage()` 加一条「无视了用户点名的组件」。
 
-### Beta 角标：只有一个组件，四处共用
+### 移动端操作菜单：宽度是配套的，别随手改
 
-「AI 素材」后面那个 `Beta` 角标是 `src/components/BetaBadge.vue`，在四个地方各挂一次：`AiBoard.vue` 的标签页（`TABS` 里 `beta: true`）、`EditorSidebar.vue` 的 AI 子菜单、`mobile/MobileActionsMenu.vue` 的移动端更多菜单、`SettingsBoard.vue` 的「AI 素材」设置卡（走 `SettingsCard` 的 `#action` 插槽）。
+`MobileActionsMenu.vue` 的容器是 `w-36`（144px），19 个 `.mobile-action-option` 都带 `whitespace-nowrap`。这个宽度是量着最长的一项（「保存到仓库」）定的，比 `MobileNavMenu` 的 `w-32` 宽一档。
 
-要点：
-
-- **不要在各处自己写 `<span>`**。同一个名字分散在四处，各写一遍迟早会写歪（字号、圆角、深浅各不相同），改文案时也会漏。要加新入口就 import 这个组件。
-- **配色全部用 `color-mix(in srgb, currentColor 14%, transparent)` 跟着所在元素的文字色走**。所以灰色菜单项上是浅灰底、主题色选中的标签页上是浅白底、深色模式下自动变淡白底——都不需要为某个位置单独调样式。
-- 已实测的四处渲染：侧栏子菜单 `32×14`、AI 面板选中标签页（白字 + 14% 白底）、设置页卡片右上角、移动端菜单单行。
-- **移动端菜单的宽度是配套的**：`MobileActionsMenu.vue` 的容器是 `w-36`（144px），19 个 `.mobile-action-option` 都带 `whitespace-nowrap`。原来是 `w-32`，加上角标后「AI 素材」被挤成「AI 素」「材」两行——**再往菜单里加字或加角标时要一并放宽 / 保住 nowrap**。
+- **往菜单里加更长的字时要一并放宽**，否则那一项会被折成两行；反过来也别为了「看起来统一」改回 `w-32`。
+- **`whitespace-nowrap` 不要删**，它是「宁可宽一点，也不要折行」的兜底。
 - 写 HTML 注释解释这段时，**注释必须在 `<div` 的上一行，不能夹在 `<div` 与属性之间**：Vue 编译器会报 `SyntaxError: Opening tag "div" not terminated`，prettier 也跟着失败。
 
 ### AI 排版遇到素材注释：整段遮起来，原封不动吐回去

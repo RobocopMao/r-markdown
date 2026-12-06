@@ -12,12 +12,12 @@ const isWebDeploy = process.env.GITHUB_ACTIONS && !isTauri
 const base = isWebDeploy ? '/r-markdown/' : isTauri ? './' : '/'
 
 // 闭源 extension 子模块：目录为空（拉取失败）时 fallback 到本地空 stub，避免编译报错
-const extensionDir = `${__dirname}/src/extension`
+const extensionDir = `${import.meta.dirname}/src/extension`
 const hasExtension =
   existsSync(extensionDir) && readdirSync(extensionDir).filter((f) => !f.startsWith('.')).length > 0
 
 // 私有 views 子模块：拉取失败时 fallback 到公开版首页
-const privateHomeFile = `${__dirname}/src/views-private/home/HomePage.vue`
+const privateHomeFile = `${import.meta.dirname}/src/views-private/home/HomePage.vue`
 const hasPrivateHome = existsSync(privateHomeFile)
 
 // 百度的两个不同跟踪 ID（可通过环境变量覆盖）

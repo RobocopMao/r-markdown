@@ -40,7 +40,6 @@ import SettingsCard from './SettingsCard.vue'
 import SettingsSlider from './SettingsSlider.vue'
 import MasonryFlow from './MasonryFlow.vue'
 import ModelMultiSelect from '@/components/ModelMultiSelect.vue'
-import BetaBadge from '@/components/BetaBadge.vue'
 import BaseTooltip from '@/components/BaseTooltip.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import { getSetting, setSetting } from '@/config/settings'
@@ -1960,7 +1959,6 @@ async function manualCheckUpdate() {
             description="说出你要的素材，按 R-Markdown 语法生成组件片段，直接插进编辑器"
             :icon="Layers"
           >
-            <template #action><BetaBadge /></template>
             <div class="space-y-3">
               <!-- 保留时长（每个面板各设各的）：口径是「从最后一次请求算起」 -->
               <div class="settings-subcard">

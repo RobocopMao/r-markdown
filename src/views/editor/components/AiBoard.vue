@@ -18,7 +18,6 @@
  */
 import { computed } from 'vue'
 import BoardHeader from './BoardHeader.vue'
-import BetaBadge from '@/components/BetaBadge.vue'
 import AiWriteDialog from './AiWriteDialog.vue'
 import AiFormatDialog from './AiFormatDialog.vue'
 import AiImageDialog from './AiImageDialog.vue'
@@ -69,12 +68,12 @@ const emit = defineEmits<{
   openSettingsMaterial: []
 }>()
 
-/** 标签页；`beta` 为真的会在文字后面挂一个小小的 Beta 角标 */
-const TABS: { key: AiTab; label: string; beta?: boolean }[] = [
+/** 标签页 */
+const TABS: { key: AiTab; label: string }[] = [
   { key: 'write', label: 'AI 写作' },
   { key: 'format', label: 'AI 排版' },
   { key: 'image', label: 'AI 配图' },
-  { key: 'material', label: 'AI 素材', beta: true },
+  { key: 'material', label: 'AI 素材' },
 ]
 
 /** 副标题跟着标签页走，一句话说清这一页在干什么 */
@@ -106,7 +105,6 @@ const description = computed(() => DESCRIPTION[props.tab])
             @click="emit('update:tab', t.key)"
           >
             {{ t.label }}
-            <BetaBadge v-if="t.beta" class="ml-1" />
           </button>
         </template>
       </BoardHeader>
